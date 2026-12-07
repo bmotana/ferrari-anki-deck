@@ -10,7 +10,11 @@ import argparse
 import logging
 import sys
 
-from ferrari_scraper import FerrariScraper
+from ferrari_scraper import (
+    DEFAULT_IMAGE_QUALITY,
+    DEFAULT_IMAGE_WIDTH,
+    FerrariScraper,
+)
 
 
 def setup_logging(verbose: bool = False):
@@ -56,16 +60,70 @@ def parse_args():
         help="Output filepath for Kaggle dataset CSV (default: ferrari_kaggle.csv).",
     )
     parser.add_argument(
+        "--apkg-out",
+        type=str,
+        default="ferrari.apkg",
+        help=(
+            "Output filepath for self-contained Anki package "
+            "(default: ferrari.apkg; pass '' to skip)."
+        ),
+    )
+    parser.add_argument(
+        "--media-dir",
+        type=str,
+        default="anki_media",
+        help=(
+            "Directory to store downloaded/compressed Anki images "
+            "(default: anki_media)."
+        ),
+    )
+    parser.add_argument(
+        "--image-width",
+        type=int,
+        default=DEFAULT_IMAGE_WIDTH,
+        help=(
+            f"Max image width in pixels for Anki photos "
+            f"(default: {DEFAULT_IMAGE_WIDTH}; 0 keeps original width)."
+        ),
+    )
+    parser.add_argument(
+        "--image-quality",
+        type=int,
+        default=DEFAULT_IMAGE_QUALITY,
+        help=(
+            f"JPEG quality 1-95 for compressed Anki photos "
+            f"(default: {DEFAULT_IMAGE_QUALITY}; lower = smaller/faster)."
+        ),
+    )
+    parser.add_argument(
+        "--remote-images",
+        action="store_true",
+        help=(
+            "Keep remote Wikimedia URLs instead of downloading/compressing "
+            "images locally."
+        ),
+    )
+    parser.add_argument(
         "-v", "--verbose", action="store_true", help="Enable verbose debug logging."
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not 1 <= args.image_quality <= 95:
+        parser.error("--image-quality must be between 1 and 95")
+    if args.image_width < 0:
+        parser.error("--image-width must be 0 or greater")
+    return args
 
 
 def main():
     args = parse_args()
     setup_logging(args.verbose)
 
-    scraper = FerrariScraper(request_delay=args.delay)
+    image_width = args.image_width if args.image_width > 0 else None
+    scraper = FerrariScraper(
+        request_delay=args.delay,
+        image_width=image_width,
+        image_quality=args.image_quality,
+    )
 
     if args.count_only:
         models = scraper.get_road_cars_list()
@@ -84,18 +142,36 @@ def main():
         print("Mode: Full scrape of all production road models")
     print(f"Anki output:   {args.anki_out}")
     print(f"Kaggle output: {args.kaggle_out}")
+    if args.remote_images:
+        print("Images:        Remote URLs (--remote-images)")
+    else:
+        width_label = f"{image_width}px" if image_width else "original width"
+        print(
+            f"Images:        Local JPEG ({width_label}, "
+            f"quality {args.image_quality}) -> {args.media_dir}"
+        )
+        if args.apkg_out:
+            print(f"Anki package:  {args.apkg_out}")
     print("=" * 60)
 
     cars = scraper.scrape(limit=args.limit)
 
+    use_local_images = not args.remote_images
+    if use_local_images:
+        scraper.download_images(cars, args.media_dir)
+
     # Save outputs
-    scraper.save_anki_csv(cars, args.anki_out)
+    scraper.save_anki_csv(cars, args.anki_out, use_local_images=use_local_images)
     scraper.save_kaggle_csv(cars, args.kaggle_out)
+    if use_local_images and args.apkg_out:
+        scraper.save_anki_apkg(cars, args.apkg_out, media_dir=args.media_dir)
 
     print("\n" + "=" * 60)
     print(f"Scraping successfully completed! Processed {len(cars)} models.")
     print(f"  1. Anki Deck saved to:   {args.anki_out}")
     print(f"  2. Kaggle Data saved to: {args.kaggle_out}")
+    if use_local_images and args.apkg_out:
+        print(f"  3. Anki Package saved:   {args.apkg_out}")
     print("=" * 60)
     return 0
 

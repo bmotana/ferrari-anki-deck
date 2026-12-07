@@ -11,12 +11,20 @@ import logging
 import os
 import re
 import time
+from io import BytesIO
 from urllib.parse import urljoin, urlparse
 
+import genanki
 import requests
 from bs4 import BeautifulSoup
+from PIL import Image, ImageOps
 
 logger = logging.getLogger("ferrari_scraper")
+
+ANKI_MODEL_ID = 1607392319
+ANKI_DECK_ID = 2059400110
+DEFAULT_IMAGE_WIDTH = 800
+DEFAULT_IMAGE_QUALITY = 80
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -35,14 +43,62 @@ EXCLUDED_CATEGORIES = {
 }
 
 
+def slugify_filename(name: str) -> str:
+    """Convert a car model name into a safe lowercase filename stem."""
+    slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+    return slug or "ferrari_car"
+
+
+def compress_image_bytes(
+    image_bytes: bytes,
+    max_width: int | None = DEFAULT_IMAGE_WIDTH,
+    quality: int = DEFAULT_IMAGE_QUALITY,
+) -> bytes:
+    """Decode, optionally downscale, and re-encode an image as a JPEG."""
+    if not 1 <= quality <= 95:
+        raise ValueError("image quality must be between 1 and 95")
+
+    with Image.open(BytesIO(image_bytes)) as opened:
+        img = ImageOps.exif_transpose(opened)
+
+        if img.mode in ("RGBA", "LA") or (
+            img.mode == "P" and "transparency" in img.info
+        ):
+            rgba = img.convert("RGBA")
+            background = Image.new("RGB", rgba.size, (255, 255, 255))
+            background.paste(rgba, mask=rgba.split()[3])
+            img = background
+        elif img.mode != "RGB":
+            img = img.convert("RGB")
+
+        if max_width and max_width > 0 and img.width > max_width:
+            new_height = max(1, round(img.height * (max_width / img.width)))
+            img = img.resize((max_width, new_height), Image.Resampling.LANCZOS)
+
+        out = BytesIO()
+        img.save(out, format="JPEG", quality=quality, optimize=True, progressive=True)
+        return out.getvalue()
+
+
 class FerrariScraper:
     """Scrapes Ferrari road car models and technical specs from Wikipedia."""
 
     ROAD_CARS_URL = "https://en.wikipedia.org/wiki/List_of_Ferrari_road_cars"
     MEDIAWIKI_API = "https://en.wikipedia.org/w/api.php"
 
-    def __init__(self, request_delay: float = 0.25):
+    def __init__(
+        self,
+        request_delay: float = 0.25,
+        image_width: int | None = DEFAULT_IMAGE_WIDTH,
+        image_quality: int = DEFAULT_IMAGE_QUALITY,
+    ):
+        if not 1 <= image_quality <= 95:
+            raise ValueError("image_quality must be between 1 and 95")
         self.delay = request_delay
+        self.image_width = (
+            image_width if (image_width is None or image_width > 0) else None
+        )
+        self.image_quality = image_quality
         self.session = requests.Session()
         self.session.headers.update(
             {
@@ -72,15 +128,16 @@ class FerrariScraper:
         self._html_cache[base_url] = soup
         return soup
 
-    def get_image_info(self, file_title: str) -> dict:
-        """Query MediaWiki API for canonical image URL and license."""
+    def get_image_info(self, file_title: str, thumb_width: int | None = None) -> dict:
+        """Query MediaWiki API for canonical image URL, thumbnail URL, and license."""
         if not file_title:
             return {}
         if not file_title.startswith("File:"):
             file_title = f"File:{file_title}"
 
-        if file_title in self._img_meta_cache:
-            return self._img_meta_cache[file_title]
+        cache_key = (file_title, thumb_width)
+        if cache_key in self._img_meta_cache:
+            return self._img_meta_cache[cache_key]
 
         params = {
             "action": "query",
@@ -89,6 +146,8 @@ class FerrariScraper:
             "iiprop": "url|extmetadata",
             "format": "json",
         }
+        if thumb_width and thumb_width > 0:
+            params["iiurlwidth"] = thumb_width
         try:
             if self.delay > 0:
                 time.sleep(self.delay)
@@ -100,6 +159,7 @@ class FerrariScraper:
                 if imageinfo:
                     info = imageinfo[0]
                     direct_url = info.get("url", "")
+                    thumb_url = info.get("thumburl", "") or direct_url
                     ext = info.get("extmetadata", {})
                     license_name = ext.get("LicenseShortName", {}).get("value", "")
                     artist = ext.get("Artist", {}).get("value", "")
@@ -107,16 +167,22 @@ class FerrariScraper:
                     artist_clean = re.sub(r"<[^>]+>", "", artist).strip()
                     res = {
                         "direct_image_url": direct_url,
+                        "thumb_url": thumb_url,
                         "license": license_name,
                         "artist": artist_clean,
                     }
-                    self._img_meta_cache[file_title] = res
+                    self._img_meta_cache[cache_key] = res
                     return res
         except Exception as e:
             logger.debug("Failed to retrieve image info for %s: %s", file_title, e)
 
-        empty_res = {"direct_image_url": "", "license": "", "artist": ""}
-        self._img_meta_cache[file_title] = empty_res
+        empty_res = {
+            "direct_image_url": "",
+            "thumb_url": "",
+            "license": "",
+            "artist": "",
+        }
+        self._img_meta_cache[cache_key] = empty_res
         return empty_res
 
     def get_road_cars_list(self) -> list[dict]:
@@ -250,6 +316,8 @@ class FerrariScraper:
             "number_produced": "",
             "designer": "",
             "image_url": model_info.get("list_image", ""),
+            "download_image_url": model_info.get("list_image", ""),
+            "local_image": "",
             "image_license": "",
             "source_url": url or "",
         }
@@ -298,6 +366,7 @@ class FerrariScraper:
                     src = img["src"]
                     full_src = ("https:" + src) if src.startswith("//") else src
                     details["image_url"] = full_src
+                    details["download_image_url"] = full_src
 
                     # Check parent link for File: metadata
                     a_parent = img.find_parent("a")
@@ -305,9 +374,15 @@ class FerrariScraper:
                         file_match = re.search(r"File:(.+)$", a_parent["href"])
                         if file_match:
                             file_title = file_match.group(1)
-                            meta = self.get_image_info(file_title)
+                            meta = self.get_image_info(
+                                file_title, thumb_width=self.image_width
+                            )
                             if meta.get("direct_image_url"):
                                 details["image_url"] = meta["direct_image_url"]
+                            if meta.get("thumb_url"):
+                                details["download_image_url"] = meta["thumb_url"]
+                            elif meta.get("direct_image_url"):
+                                details["download_image_url"] = meta["direct_image_url"]
                             if meta.get("license"):
                                 details["image_license"] = meta["license"]
 
@@ -389,11 +464,103 @@ class FerrariScraper:
 
         return results
 
+    def _fetch_image_bytes(self, url: str) -> bytes:
+        """Download raw image bytes from a URL."""
+        if self.delay > 0:
+            time.sleep(self.delay)
+        resp = self.session.get(url, timeout=20)
+        resp.raise_for_status()
+        return resp.content
+
+    def download_images(self, cars: list[dict], media_dir: str) -> list[dict]:
+        """Download and compress car images locally into media_dir."""
+        os.makedirs(media_dir, exist_ok=True)
+        used_filenames: set[str] = set()
+        downloaded = 0
+        total_bytes = 0
+
+        for idx, car in enumerate(cars, start=1):
+            primary_url = (
+                car.get("download_image_url") or car.get("image_url") or ""
+            ).strip()
+            fallback_url = (car.get("image_url") or "").strip()
+            if not primary_url:
+                car["local_image"] = ""
+                continue
+
+            stem = slugify_filename(car.get("name", ""))
+            filename = f"{stem}.jpg"
+            suffix = 2
+            while filename in used_filenames:
+                filename = f"{stem}_{suffix}.jpg"
+                suffix += 1
+
+            try:
+                try:
+                    raw_bytes = self._fetch_image_bytes(primary_url)
+                except Exception:
+                    if not fallback_url or fallback_url == primary_url:
+                        raise
+                    raw_bytes = self._fetch_image_bytes(fallback_url)
+
+                compressed = compress_image_bytes(
+                    raw_bytes,
+                    max_width=self.image_width,
+                    quality=self.image_quality,
+                )
+                out_path = os.path.join(media_dir, filename)
+                with open(out_path, "wb") as f:
+                    f.write(compressed)
+
+                used_filenames.add(filename)
+                car["local_image"] = filename
+                downloaded += 1
+                total_bytes += len(compressed)
+                logger.debug(
+                    "[%d/%d] Saved %s (%.1f KB)",
+                    idx,
+                    len(cars),
+                    filename,
+                    len(compressed) / 1024,
+                )
+            except Exception as e:
+                car["local_image"] = ""
+                logger.warning(
+                    "Failed to download/compress image for %s (%s): %s",
+                    car.get("name", "unknown"),
+                    primary_url,
+                    e,
+                )
+
+        logger.info(
+            "Saved %d/%d compressed images to %s (total: %.2f MB)",
+            downloaded,
+            len(cars),
+            media_dir,
+            total_bytes / (1024 * 1024),
+        )
+        return cars
+
     @staticmethod
-    def save_anki_csv(cars: list[dict], filepath: str):
+    def _format_anki_fields(
+        car: dict, use_local_images: bool = True
+    ) -> tuple[str, str]:
+        """Build (front, back) HTML/text fields for an Anki note."""
+        local_img = (car.get("local_image") or "").strip()
+        remote_img = (car.get("image_url") or "").strip()
+        img_src = local_img if (use_local_images and local_img) else remote_img
+        front = f'<img src="{img_src}">' if img_src else ""
+
+        name = (car.get("name") or "").strip()
+        years = (car.get("years_produced") or "").strip()
+        back = f"{name} ({years})" if years else name
+        return front, back
+
+    @staticmethod
+    def save_anki_csv(cars: list[dict], filepath: str, use_local_images: bool = True):
         """
         Generate ferrari_anki.csv with columns:
-        front: <img src="{image_url}">
+        front: <img src="{local_image_or_url}">
         back: {name} ({years_produced})
         """
         os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
@@ -401,15 +568,68 @@ class FerrariScraper:
             writer = csv.writer(f)
             writer.writerow(["front", "back"])
             for car in cars:
-                img_url = car.get("image_url", "").strip()
-                front = f'<img src="{img_url}">' if img_url else ""
-
-                name = car.get("name", "").strip()
-                years = car.get("years_produced", "").strip()
-                back = f"{name} ({years})" if years else name
-
+                front, back = FerrariScraper._format_anki_fields(
+                    car, use_local_images=use_local_images
+                )
                 writer.writerow([front, back])
         logger.info("Saved Anki deck CSV: %s (%d rows)", filepath, len(cars))
+
+    @staticmethod
+    def save_anki_apkg(
+        cars: list[dict],
+        filepath: str,
+        media_dir: str,
+        deck_name: str = "Ferrari Road Cars",
+    ):
+        """Generate a self-contained .apkg deck bundling compressed local images."""
+        model = genanki.Model(
+            ANKI_MODEL_ID,
+            "Ferrari Model Card",
+            fields=[{"name": "Front"}, {"name": "Back"}],
+            templates=[
+                {
+                    "name": "Card 1",
+                    "qfmt": "{{Front}}",
+                    "afmt": '{{FrontSide}}<hr id="answer">{{Back}}',
+                }
+            ],
+            css=(
+                ".card { font-family: arial; font-size: 20px; "
+                "text-align: center; color: black; background-color: white; }\n"
+                "img { max-width: 100%; height: auto; }"
+            ),
+        )
+        deck = genanki.Deck(ANKI_DECK_ID, deck_name)
+
+        media_files: list[str] = []
+        seen_media: set[str] = set()
+        for car in cars:
+            front, back = FerrariScraper._format_anki_fields(car, use_local_images=True)
+            name = (car.get("name") or "").strip()
+            years = (car.get("years_produced") or "").strip()
+            note = genanki.Note(
+                model=model,
+                fields=[front, back],
+                guid=genanki.guid_for(name, years),
+            )
+            deck.add_note(note)
+
+            local_img = (car.get("local_image") or "").strip()
+            if local_img:
+                media_path = os.path.join(media_dir, local_img)
+                if os.path.isfile(media_path) and media_path not in seen_media:
+                    seen_media.add(media_path)
+                    media_files.append(media_path)
+
+        os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
+        package = genanki.Package(deck, media_files=media_files)
+        package.write_to_file(filepath)
+        logger.info(
+            "Saved Anki package: %s (%d notes, %d media files)",
+            filepath,
+            len(cars),
+            len(media_files),
+        )
 
     @staticmethod
     def save_kaggle_csv(cars: list[dict], filepath: str):

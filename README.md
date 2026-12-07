@@ -2,13 +2,15 @@
 
 [![CI](https://github.com/bmotana/ferrari-anki-deck/actions/workflows/ci.yml/badge.svg)](https://github.com/bmotana/ferrari-anki-deck/actions/workflows/ci.yml)
 
-Build an image-led Ferrari road-car flashcard deck and a reusable dataset from Wikipedia. One command creates two CSV files: an Anki import with image cards, and a Kaggle-friendly dataset with production and technical details.
+Build an image-led Ferrari road-car flashcard deck and a reusable dataset from Wikipedia. One command downloads and compresses images locally for fast offline loading in Anki, generating an `.apkg` deck package, an Anki CSV, and a Kaggle-friendly dataset with production and technical details.
 
 ## What it creates
 
 | File | Intended use | Contents |
 | --- | --- | --- |
-| `ferrari_anki.csv` | Import into Anki | `front` HTML image and `back` model name/year |
+| `ferrari.apkg` | Import directly into Anki | Self-contained Anki deck with bundled compressed JPEG photos |
+| `ferrari_anki.csv` | Import into Anki | `front` HTML image (`<img src="...">`) and `back` model name/year |
+| `anki_media/` | Local Anki media files | Compressed JPEG photos referenced by `ferrari_anki.csv` and `ferrari.apkg` |
 | `ferrari_kaggle.csv` | Publish or analyse | Model, production years, engine, power, body style, image licence, source URL, and more |
 
 Generated datasets and Anki packages are deliberately excluded from Git so that the repository stays lightweight.
@@ -40,12 +42,18 @@ Useful options:
 --delay SECONDS     Set a polite delay between requests; default: 0.25
 --anki-out PATH     Choose the Anki CSV output path
 --kaggle-out PATH   Choose the dataset CSV output path
+--apkg-out PATH     Choose the Anki package (.apkg) output path; pass '' to skip
+--media-dir PATH    Directory for compressed local images; default: anki_media
+--image-width PX    Max image width in pixels (0 keeps original); default: 800
+--image-quality N   JPEG quality 1-95 (lower = smaller/faster); default: 80
+--remote-images     Keep remote Wikimedia URLs instead of downloading locally
 -v, --verbose       Show debug logging
 ```
 
 ## Importing into Anki
 
-Import `ferrari_anki.csv` as a comma-separated file with two fields. Map `front` to the card front and `back` to the card back. The front field contains an HTML `<img>` tag that points to the image URL.
+* **Recommended (bundled images):** Open `ferrari.apkg` directly in Anki (`File -> Import`). The compressed JPEG images are packaged inside so cards load instantaneously and work offline.
+* **CSV import:** Import `ferrari_anki.csv` as a comma-separated file with two fields (`front` and `back`). If using local images, copy the files from `anki_media/` into Anki's `collection.media` folder (or run with `--remote-images` to keep remote URLs).
 
 ## Data source and responsible use
 
